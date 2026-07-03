@@ -1,0 +1,868 @@
+---
+title: "HEU_Microbiome_Metabolomics"
+format: html
+editor: visual
+---
+
+## Notebook setup
+
+```{r}
+
+#| label: setup
+#| warning: false
+
+setwd("/Volumes/T7/Li Lab/github/2025-08-04_HEU_analysis/immune_profile_analysis/heu_multiomics_manuscript/")
+
+library(tidyverse)
+library(ggrepel)
+library(rstatix)
+library(ggpubr)
+library(showtext)
+library(seriation)
+library(DESeq2)
+library(phyloseq)
+library(microbiome)
+library(microViz)
+library(ggalluvial)
+
+font_add("Arial", "/System/Library/Fonts/Supplemental/Arial.ttf")
+showtext_opts(dpi = 300)
+showtext_auto(enable = TRUE)
+
+this_date <- "2025-12-17"
+results_dir <- glue::glue("/Volumes/T7/Li Lab/github/2025-08-04_HEU_analysis/immune_profile_analysis/heu_multiomics_manuscript/{this_date}_results/")
+
+figure1_dir <- glue::glue("{results_dir}figure1/")
+figure2_dir <- glue::glue("{results_dir}figure2/")
+
+modes <- c("HILIC_neg", "HILIC_pos", "RP_neg", "RP_pos") 
+
+this_metab_data_date <- "2025-12-16"
+met_output_dir <- glue::glue("/Volumes/T7/Li Lab/github/2025-08-04_HEU_analysis/immune_profile_analysis/heu_metabolomics_manuscript/{this_metab_data_date}_processed_data/")
+
+```
+
+## Fetch Metadata from NCBI
+
+```{r}
+# Search SRA for bioproject
+bioproject_id <- "PRJNA816484"
+
+sra_search <- entrez_search(
+  db = "sra",
+  term = paste0(bioproject_id, "[BioProject]"),
+  use_history = TRUE,
+  retmax = 10000
+)
+
+# Link SRA runs to BioSample IDs
+sra_links <- entrez_link(dbfrom = "sra", web_history = sra_search$web_history, db = "biosample")
+biosample_ids <- sra_links$links$sra_biosample
+
+length(biosample_ids)  # should be all ~900+
+
+# Function to fetch and parse a batch of BioSample XML
+fetch_biosample_batch <- function(ids_batch) {
+  xml_text <- entrez_fetch(db = "biosample", id = ids_batch, rettype = "xml")
+  doc <- read_xml(xml_text)
+  samples <- xml_find_all(doc, "//BioSample")
+  
+  # Extract attributes
+  df <- data.frame(
+    accession = xml_attr(samples, "accession"),
+    stringsAsFactors = FALSE
+  )
+  
+  # Extract each attribute as key-value pairs
+  attr_list <- lapply(samples, function(x) {
+    attrs <- xml_find_all(x, ".//Attribute")
+    data.frame(
+      attribute = xml_attr(attrs, "attribute_name"),
+      value = xml_text(attrs),
+      stringsAsFactors = FALSE
+    )
+  })
+  
+  # Combine into a long dataframe
+  df_long <- do.call(rbind, lapply(seq_along(attr_list), function(i){
+    cbind(accession = df$accession[i], attr_list[[i]])
+  }))
+  
+  return(df_long)
+}
+
+# Fetch all BioSamples in batches (e.g., 50 per batch)
+batch_size <- 50
+batches <- split(biosample_ids, ceiling(seq_along(biosample_ids)/batch_size))
+
+biosample_long <- do.call(rbind, lapply(batches, fetch_biosample_batch))
+
+biosample_wide <- biosample_long %>%
+  pivot_wider(names_from = attribute, values_from = value)
+
+# also need to fetch run info
+url <- paste0(
+  "https://www.ebi.ac.uk/ena/portal/api/filereport?",
+  "accession=PRJNA816484",
+  "&result=read_run",
+  "&fields=run_accession,sample_accession,experiment_accession,library_name,library_strategy,library_source,library_selection,library_layout,instrument_model",
+  "&format=tsv"
+)
+
+# Read into R
+read_run_df <- read.delim(url, sep = "\t", header = TRUE, stringsAsFactors = FALSE)
+head(read_run_df)
+
+biosample_all <- biosample_wide %>%
+  dplyr::left_join(., read_run_df,
+              by = join_by(accession == sample_accession))
+
+# the actual microbiome feature table
+microbiome_tbl <- read.delim("~/Desktop/Li Lab/Projects/HEU/weinberg_alltaxa_cts_12Feb2020.txt")
+
+all_samples <- paste0(colnames(microbiome_tbl)[-1], ".1")
+
+biosample_all <- biosample_all %>%
+  mutate(in_microbiome_tbl = library_name %in% all_samples)
+
+write.csv(biosample_all,
+          glue::glue("{output_dir}{Sys.Date()}_biosample_all.csv"))
+```
+
+## Make Phyloseq Object
+
+```{r}
+
+output_dir <- "./clinical_data/"
+dir.create(output_dir)
+
+metaphlan_df <- read.delim("/Volumes/T7/Li Lab/Projects/HEU/weinberg_alltaxa_cts_12Feb2020.txt",
+                           header = TRUE,
+                           sep = "\t",
+                           row.names = 1,
+                           stringsAsFactors = FALSE,
+                           comment.char = "#")
+
+### otu
+
+otu_mat <- as.matrix(metaphlan_df)
+otu_table <- otu_table(otu_mat, taxa_are_rows = TRUE)
+
+### metadata
+
+sample_data_df <- biosample_all %>%
+  filter(in_microbiome_tbl) %>%
+  mutate(sample_name = gsub("\\.1", "", library_name)) %>%
+  select(-c(accession, strain, collection_date,
+            env_biome, env_feature, env_material,
+            geo_loc_name, isol_growth_condt, lat_lon)) %>%
+  as.data.frame() %>%
+  mutate(HEU = factor(HEU, levels = c("HUU", "HEU")),
+         sample_id = case_when(Dyad == "Baby" ~ paste0(gsub("-", "", participantid), "_B"),
+                               Dyad == "Mother" ~ paste0(gsub("-", "", participantid), "_M")))
+
+rownames(sample_data_df) <- sample_data_df$sample_name
+
+sample_data <- sample_data(sample_data_df)
+
+write.csv(sample_data_df,
+          "/Volumes/T7/Li Lab/github/2025-08-04_HEU_analysis/immune_profile_analysis/clinical_data/2025-09-11_microbiome_metabolome_correlation/sample_data_df.csv")
+
+
+### taxa table
+
+# Extract taxonomic ranks from rownames
+tax_split <- rownames(metaphlan_df) %>%
+  strsplit("\\/") %>%
+  lapply(function(x) {
+    full <- rep(NA, 8)
+    full[1:length(x)] <- x
+    return(full)
+  }) %>%
+  do.call(rbind, .) 
+
+tax_split <- tax_split[, -ncol(tax_split)]
+
+colnames(tax_split) <- c("Kingdom", "Phylum", "Class", "Order", "Family", "Genus", "Species")
+rownames(tax_split) <- rownames(otu_mat)
+
+# Make taxonomy table
+tax_table <- tax_split %>%
+  as.data.frame() %>%
+  as.matrix() %>%
+  tax_table()
+
+### combine to phyloseq
+
+ps <- phyloseq(otu_table, tax_table, sample_data)
+
+# Minimum acceptable library size (e.g., 200 reads)
+# Note this is low-depth data
+min_reads <- 200
+
+# Calculate total reads per sample
+# sample_sums(ps)
+
+# Filter
+# Get sample names that pass the min_reads filter
+keep_samples <- sample_names(ps)[sample_sums(ps) >= min_reads]
+
+# Now prune samples by those names
+ps_filtered <- prune_samples(keep_samples, ps)
+
+# Remove taxa with fewer than 10 total reads across all samples
+ps_filtered <- prune_taxa(taxa_sums(ps_filtered) > 10, ps)  
+
+saveRDS(ps_filtered, "/Volumes/Storage/JC_JAX_2025/2025-08-04_HEU_analysis/immune_profile_analysis/clinical_data/2025-09-11_microbiome_metabolome_correlation/ps_filtered.RDS")
+
+# transform to relative abundances
+ps_rel <- transform_sample_counts(ps, function(x) x / sum(x))
+
+saveRDS(ps_rel, "/Volumes/Storage/JC_JAX_2025/2025-08-04_HEU_analysis/immune_profile_analysis/clinical_data/2025-09-11_microbiome_metabolome_correlation/ps_rel.RDS")
+
+### random plot for funs
+
+output_dir <- glue::glue("./clinical_data/{Sys.Date()}_microbiome_metabolome_correlation/")
+dir.create(output_dir)
+
+## using microViz
+
+# tax_fix_interactive(ps_filtered_mom)
+
+p_barplot_mom <- ps_rel %>%
+  ps_filter(Dyad == "Mother", Visit == "Delivery", .keep_all_taxa = TRUE) %>%
+  subset_taxa(., Genus != "root Kingdom") %>%
+  comp_barplot(tax_level = "Genus", 
+               n_taxa = 20, 
+               merge_other = FALSE, 
+               label = NULL) +
+  facet_wrap(vars(HEU), scales = "free") + # scales = "free" is IMPORTANT!
+  coord_flip() +
+  ggtitle(
+    "Microbiome of HEU/HUU Mothers at Delivery"
+  ) +
+  theme(axis.ticks.y = element_blank(), 
+        strip.text = element_text(face = "bold", size = 12),
+        strip.background = element_blank()) +
+  guides(fill = guide_legend(ncol = 1))
+
+ggsave(p_barplot_mom,
+       file = glue::glue("{output_dir}{Sys.Date()}_mothers_delivery_genus_barplot.png"),
+       height = 8,
+       width = 12)
+
+p_barplot_baby <- ps_rel %>%
+  ps_filter(Dyad == "Baby", Visit == "6 Weeks", .keep_all_taxa = TRUE) %>%
+  subset_taxa(., Genus != "root Kingdom") %>%
+  comp_barplot(tax_level = "Genus", 
+               n_taxa = 20, 
+               merge_other = FALSE, 
+               label = NULL) +
+  facet_wrap(vars(HEU), scales = "free") + # scales = "free" is IMPORTANT!
+  coord_flip() +
+  ggtitle(
+    "Microbiome of HEU/HUU Infants at 6 weeks of age"
+  ) +
+  theme(axis.ticks.y = element_blank(), 
+        strip.text = element_text(face = "bold", size = 12),
+        strip.background = element_blank()) +
+  guides(fill = guide_legend(ncol = 1))
+
+ggsave(p_barplot_baby,
+       file = glue::glue("{output_dir}{Sys.Date()}_infants_6weeks_genus_barplot.png"),
+       height = 8,
+       width = 12)
+```
+
+## Run DESeq2
+
+```{r}
+# first set up microbiome data to mothers only
+
+# Filter to mothers @ delivery
+# using raw counts because going to use DESeq2
+ps_mom <- subset_samples(ps_filtered, Dyad == "Mother" & Visit == "Delivery")
+
+# Aggregate to Genus
+ps_mom_g <- tax_glom(ps_mom, taxrank = "Genus")
+
+# Prune taxa that are now zero across all samples
+ps_mom_g <- prune_taxa(taxa_sums(ps_mom_g) > 0, ps_mom_g)
+
+# Convert phyloseq → DESeq2 object
+dds <- phyloseq_to_deseq2(ps_mom_g, ~ HEU)
+
+# Run DESeq2 differential abundance analysis
+dds <- DESeq(dds)
+
+# Extract results 
+res <- results(dds, contrast = c("HEU", "HUU", "HEU"))
+
+# Add taxonomy annotations
+res_tax <- cbind(as(res, "data.frame"),
+                 as(tax_table(ps_mom_g)[rownames(res), ], "matrix"))
+
+# Filter for significant genera (padj < 0.05)
+sig_genera <- res_tax %>%
+  filter(!is.na(padj) & padj < 0.05) %>%
+  arrange(padj)
+
+sig_genus_names <- unique(sig_genera$Genus)
+
+# subset to sig Genus only
+ps_sig <- subset_taxa(ps_mom_g, Genus %in% sig_genus_names)
+
+# Extract abundance table - OLD! 
+# otu_mat <- otu_table(ps_sig)
+# otu_df <- as.data.frame(t(otu_mat))
+
+# NEED TO USE TRANSFORMED COUNTS FOR CORRELATING WITH METABOLOMICS!
+
+# Convert phyloseq to DESeq2 object
+dds <- phyloseq_to_deseq2(ps_sig, ~1)  # ~1 means no design, just normalization
+
+# Perform variance stabilizing transformation
+vsd <- varianceStabilizingTransformation(dds, blind = TRUE)
+
+# Extract transformed counts
+otu_vst <- assay(vsd) %>% t()   # rows = genera, columns = samples
+
+write.csv(otu_vst,
+          glue::glue("{output_dir}{Sys.Date()}_deseq_transformed_otu_table.csv"))
+
+# plot of DESeq2 results
+
+res_tax_plot <- res_tax %>%
+  filter(!is.na(padj)) %>%
+  mutate(log10pvalue = -log10(padj),
+         is_important = padj < 0.05) 
+
+colpal <- pals::kelly(n = length(unique(res_tax_plot$Phylum)) + 1)[-1]
+names(colpal) <- unique(res_tax_plot$Phylum)
+
+p_res <- ggplot(res_tax_plot,
+                aes(y = log10pvalue,
+                    x = Phylum,
+                    label = ifelse(is_important, Genus, NA))) +
+  geom_point(aes(size = abs(log2FoldChange),
+                 fill = Phylum),
+             alpha = 0.75,
+             color = "grey",
+             shape = 21) +
+  scale_fill_manual(values = colpal) +
+  theme_bw() +
+  ggtitle("Plot of DE Microbes in HEU (Genus)",
+          subtitle = "DE microbes with q < 0.05 labelled") +     
+  labs(
+    x = "Phylum",
+    y = "-Log10 (Adjusted P-value)",
+  ) +
+  guides(fill = "none") +
+  geom_text_repel(
+    na.rm = TRUE,          # ignore NA labels
+    size = 3,
+    box.padding = 0.3,
+    point.padding = 0.5
+  ) +
+  theme(
+    axis.text = element_text(size = 11),
+    axis.title = element_text(size = 12),
+    legend.title = element_text(size = 11),
+    legend.text = element_text(size = 10),
+    strip.text = element_text(size = 11),
+    axis.text.x = element_text(angle = 45, vjust = 1, hjust = 1),
+    panel.grid = element_blank()) 
+
+ggsave(p_res,
+       filename = glue::glue("{output_dir}{Sys.Date()}_deseq_heu_results.png"),
+       width = 8, 
+       height = 5)
+
+#### For Adriana
+
+ad_output_dir <- glue::glue("{output_dir}/heu_microbiome/")
+dir.create(ad_output_dir)
+
+p_res <- ggplot(res_tax_plot %>%
+                  filter(pvalue < 0.05) %>%
+                  mutate(log2FoldChange = -log2FoldChange),
+                aes(y = Genus,
+                    x = log2FoldChange)) +
+  geom_point(aes(size = log10pvalue,
+                 color = Phylum,
+                 shape = is_important),
+             alpha = 0.75) +
+  scale_color_manual(values = colpal) +
+  scale_shape_manual(values = c(1, 16),
+                     guide = "none") +
+  theme_bw() +
+  ggtitle("Plot of DE Microbes in HEU (Genus)",
+          subtitle = "DE microbes with q < 0.05 filled circle") +     
+  labs(
+    y = "Phylum",
+    x = "Log2 Fold-Change",
+    color = "Phylum",
+    size = "-log10 P-value"
+  ) +
+  theme(
+    axis.text = element_text(size = 11),
+    axis.title = element_text(size = 12),
+    legend.title = element_text(size = 11),
+    legend.text = element_text(size = 10),
+    strip.text = element_text(size = 11),
+    axis.text.x = element_text(angle = 45, vjust = 1, hjust = 1),
+    panel.grid = element_blank())
+
+ggsave(p_res,
+       filename = glue::glue("{ad_output_dir}{Sys.Date()}_deseq_heu_results.png"),
+       width = 7, 
+       height = 8)
+
+top_genus <- res_tax_plot %>%
+  tibble::rownames_to_column() %>%
+  filter(padj < 0.05) %>%
+  pull(rowname)
+
+top_genus_names <- res_tax_plot %>%
+  tibble::rownames_to_column() %>%
+  filter(padj < 0.05) %>%
+  pull(Genus)
+
+otu_vst_full <- otu_vst %>%
+  as.data.frame() %>%
+  tibble::rownames_to_column(.) %>%
+  dplyr::left_join(., sample_data_df %>%
+                     select(sample_name, HEU),
+                   by = join_by(rowname == sample_name))
+  
+for(j in 1:length(top_genus)){
+  
+  plot_df <- otu_vst_full %>%
+    select(all_of(top_genus[j]), HEU, rowname) 
+  
+  p <- ggplot(plot_df, 
+              aes(x = HEU, 
+                  y = .data[[top_genus[j]]])) +
+    geom_boxplot(alpha = 0.65,
+                 outliers = FALSE,
+                aes(fill = HEU)) +
+    geom_jitter(width = 0.2, 
+                alpha = 0.85, 
+                size = 1.75) +
+    scale_color_viridis_d(direction = -1) +
+    scale_fill_manual(values = c("HUU" = "#1A85FF", 
+                                 "HEU" = "#D41159"),
+                      guide="none") +
+    theme_bw() +
+    labs(
+      x = NULL,
+      y = NULL,
+      title = glue::glue("VST Count of {top_genus_names[j]}\nMaternal Fecal Samples")
+    ) +
+    theme(
+      axis.text = element_text(size = 9),
+      title = element_text(size = 8))
+  
+  ggplot2::ggsave(glue::glue("{ad_output_dir}{Sys.Date()}_{top_genus_names[j]}_heu_mother_microbiome_box_plot.png"),
+                  width = 3,
+                  height = 3.25)
+  
+}
+
+```
+
+## Microbiome x Metabolomics
+
+### Maternal + Cord Correlations
+
+```{r}
+
+microbiome_dir <- glue::glue("{figure2_dir}{this_date}_metabolomics_microbiome_correlation/")
+dir.create(microbiome_dir)
+
+otu_vst <- read.csv("/Volumes/T7/Li Lab/github/2025-08-04_HEU_analysis/immune_profile_analysis/clinical_data/2025-09-11_microbiome_metabolome_correlation/2025-09-11_deseq_transformed_otu_table_GENUS.csv",
+                    row.names = 1)
+
+sample_data_df <- read.csv(glue::glue("/Volumes/T7/Li Lab/github/2025-08-04_HEU_analysis/immune_profile_analysis/clinical_data/2025-09-11_microbiome_metabolome_correlation/sample_data_df.csv", 
+                                      row.names = 1)) %>%
+  filter(X %in% rownames(otu_vst)) %>%
+  arrange(match(X, rownames(otu_vst)))
+
+for(m in modes){
+  
+  this_metab_data <- glue::glue("{met_output_dir}{this_metab_data_date}_{m}/")
+  
+  this_ft_tbl <- list.files(this_metab_data,
+                            pattern = "feature_table",
+                            full.names = TRUE) %>%
+    read.csv(., row.names = 1) %>%
+    filter(rownames(.) %in% all_correlations_df_top$feature) %>%
+    t()
+  
+  this_annots <- list.files(this_metab_data,
+                            pattern = "annotation",
+                            full.names = TRUE) %>%
+    read.delim(., sep = ",") %>%
+    mutate(annotation = ifelse(annotation == "", NA, annotation))
+  
+  this_metadata <- list.files(this_metab_data,
+                              pattern = "metadata",
+                              full.names = TRUE) %>%
+    read.csv(., row.names = 1)
+  
+  for(this_who in c("Cord", "Maternal")){
+    
+    this_metadata_filt <- this_metadata %>%
+      filter(origin == this_who)
+    
+    this_ft_tbl_filt <- this_ft_tbl[rownames(this_ft_tbl) %in% this_metadata_filt$sample_name, ]
+    
+    # make analysis df
+    anal_df <- dplyr::bind_cols(this_metadata_filt, 
+                                this_ft_tbl_filt) 
+    
+    if(this_who == "Cord"){
+      
+      anal_df_full <- anal_df %>%
+        dplyr::rename(metabolomics_sample_name = sample_name) %>%
+        dplyr::left_join(., sample_data_df %>%
+                           filter(Visit == "Delivery"),
+                         by = join_by(participant_id == participantid)) %>%
+        filter(!is.na(library_name))
+      
+      # Make sure rownames match
+      common_samples <- intersect(rownames(otu_vst), anal_df_full$sample_name)
+      
+    }
+    
+    # Filter and align both datasets
+    otu_df_filt <- otu_vst[common_samples, ]
+    
+    # Now get the metabolic features that are correlated with immune cells
+    this_top_feats <- all_correlations_df_top %>%
+      filter(mode == m & pvalue < 0.05 & origin == this_who)
+    
+    metab_df_filt <- anal_df_full[match(common_samples, anal_df_full$sample_name), ] %>%
+      as.data.frame() %>%
+      dplyr::select(sample_name, all_of(unique(this_top_feats$feature)))
+    
+    # Set rownames to sample ID for metabolite data
+    rownames(metab_df_filt) <- metab_df_filt$sample_name
+    
+    metab_mat <- metab_df_filt %>% select(-sample_name)
+    
+    # Split metabolites into chunks
+    chunks <- split(1:ncol(metab_mat), ceiling(seq_along(1:ncol(metab_mat))/100))
+    
+    # Run correlation between Genus x metabolites highly correlated with immune cells
+    cor_list <- future_lapply(chunks, function(idx){
+      psych::corr.test(otu_df_filt, 
+                       metab_mat[, idx], 
+                       method = "spearman", 
+                       adjust = "BH")
+    })
+    
+    # Convert correlation matrix to long form
+    cor_df <- do.call(cbind, lapply(cor_list, function(x) x$r)) %>% as.data.frame()
+    cor_df$X_var <- rownames(cor_df)
+    cor_long <- pivot_longer(cor_df, cols = -X_var, names_to = "Y_var", values_to = "correlation")
+    
+    # Repeat for p-values
+    pval_df <- do.call(cbind, lapply(cor_list, function(x) x$p)) %>% as.data.frame()
+    pval_df$X_var <- rownames(pval_df)
+    pval_long <- pivot_longer(pval_df, cols = -X_var, names_to = "Y_var", values_to = "p")
+    
+    # Merge
+    corr_results <- left_join(cor_long, pval_long, by = c("X_var", "Y_var"))
+    
+    write.csv(corr_results %>%
+                mutate(mode = m,
+                       origin = this_who),
+              file = glue::glue("{microbiome_dir}{Sys.Date()}_{m}_{this_who}_correlation_network_microbes_metabolites.csv"))
+    
+    write.csv(this_top_feats %>%
+                mutate(mode = m,
+                       origin = this_who),
+              file = glue::glue("{microbiome_dir}{Sys.Date()}_{m}_{this_who}_correlation_network_metabolites_immune_cells.csv"))
+    
+    corr_results_sig_all <- corr_results %>%
+      dplyr::filter(p < 0.05) %>%
+      dplyr::left_join(., this_annots %>%
+                         dplyr::select(id_number, annotation),
+                       by = join_by(Y_var == id_number)) %>%
+      dplyr::distinct() %>%
+      dplyr::group_by(X_var, Y_var) %>%
+      slice_head(n = 1) %>%
+      dplyr::arrange(p) %>%
+      dplyr::mutate(X_var = stringr::word(X_var, -1, sep = "/")) %>%
+      dplyr::rename(microbe = X_var,
+                    feature = Y_var,
+                    pvalue = p)
+    
+    write.csv(corr_results_sig_all %>%
+                mutate(mode = m,
+                       origin = this_who),
+              file = glue::glue("{microbiome_dir}{Sys.Date()}_{m}_{this_who}_correlation_network_microbes_metabolites_significant.csv"))
+    
+  }
+  
+}
+
+```
+
+### Load microbe x metab correlations
+
+Add updated annotations and use these for figures.
+
+```{r}
+
+annot_2026 <- "/Volumes/T7/Li Lab/github/2025-08-04_HEU_analysis/combining_ms1_ms2_annotations/2026-05-28_combined_heu_annotations_authlib_csm_srm_l2_l4.csv" %>% 
+  read.csv(., row.names = 1) %>%
+  dplyr::rename(feature_id = id)
+
+# MICROBES x METABOLITES
+
+corr_microbes_all_modes <- list.files(
+  microbiome_dir,
+  pattern = "microbes_metabolites.csv",
+  full.names = TRUE
+) %>%
+  map_dfr(~ readr::read_delim(.x, show_col_types = FALSE) %>%
+            mutate(source_file = basename(.x))) %>%
+  dplyr::bind_rows() %>%
+  dplyr::select(-'...1') %>%
+  dplyr::rename(microbe = X_var,
+                    feature = Y_var,
+                    pvalue = p) %>%
+  dplyr::left_join(., annot_2026 %>% dplyr::rename(feature = feature_id),
+                   by = join_by(feature, mode)) %>%
+  mutate(plot_nm = paste0(lib_name, "_", feature)) %>%
+  filter(anot_level != "L4") %>% 
+  dplyr::filter(pvalue < 0.05) 
+
+  
+# METABOLITES x IMMUNE CELLS
+corr_immune_all_modes <- list.files(
+  microbiome_dir,
+  pattern = "correlation_network_metabolites_immune_cells.csv",
+  recursive = TRUE,
+  full.names = TRUE) %>%
+  map_dfr(~ readr::read_delim(.x, show_col_types = FALSE) %>%
+            mutate(source_file = basename(.x))) %>%
+  dplyr::bind_rows() %>%
+  arrange(pvalue) %>%
+  dplyr::select(-c(volcano_annotation, '...1')) %>%
+  dplyr::left_join(., annot_2026 %>% dplyr::rename(feature = feature_id),
+                   by = join_by(feature, mode)) %>%
+  mutate(plot_nm = paste0(lib_name, "_", feature)) %>%
+  filter(anot_level != "L4") %>%
+  filter(volcano_pvalue <= 0.05)
+
+corr_immune_all_modes_m <- corr_immune_all_modes %>%
+            filter(origin == "Maternal")
+
+corr_immune_all_modes_cord <- corr_immune_all_modes %>%
+            filter(origin == "Cord")
+
+corr_microbes_all_modes_m <- corr_microbes_all_modes %>%
+  filter(origin == "Maternal")
+
+corr_microbes_all_modes_cord <- corr_microbes_all_modes %>%
+  filter(origin == "Cord")
+```
+
+### Alluvial Plots
+
+```{r}
+alluv_dir <- glue::glue("{microbiome_dir}{Sys.Date()}_alluv_dir/")
+dir.create(alluv_dir)
+
+library(ggalluvial)
+library(patchwork)
+
+for(this_met_group in names(metabolite_groups)){
+  
+  # metabolites x microbiome
+  met2micro <- corr_microbes_all_modes %>%
+    dplyr::filter(grepl(paste0(tolower(metabolite_groups[[this_met_group]]), collapse = "|"), tolower(lib_name))) %>%
+    dplyr::mutate(
+      annotation = gsub("_[^_]*$", "", lib_name),
+      annotation_short = str_trunc(annotation, 25, ellipsis = ""),
+      plot_nm = paste0(annotation_short, "_", feature)
+    ) %>%
+    dplyr::rename(from = plot_nm, 
+                  to = microbe) %>%
+    dplyr::filter(!is.na(from)) %>%
+    dplyr::mutate(to = sub(".*\\.", "", to),
+           layer = paste0(origin, "_Microbiome"),
+           to_from = paste0(to, "_", from)) %>%
+    dplyr::select(annotation_short, to, from, origin, correlation, pvalue, layer, to_from)
+  
+  met2immune <- corr_immune_all_modes %>%
+    dplyr::filter(grepl(paste0(tolower(metabolite_groups[[this_met_group]]), collapse = "|"), tolower(lib_name))) %>%
+    dplyr::mutate(
+      annotation = gsub("_[^_]*$", "", lib_name),
+      annotation_short = str_trunc(annotation, 25, ellipsis = ""),
+      plot_nm = paste0(annotation_short, "_", feature)
+    ) %>%
+    dplyr::left_join(., facs_names %>%
+                       dplyr::select(plot_names,
+                              markers), 
+                     by = join_by(immune_cell == plot_names)) %>%
+    dplyr::rename(to = markers, 
+                  from = plot_nm) %>%
+    dplyr::filter(!is.na(to)) %>%
+    dplyr::select(to, from, origin, correlation, pvalue, annotation_short) %>%
+    dplyr::mutate(layer = paste0(origin, "_Immune"),
+                  to_from = paste0(to, "_", from)) 
+  
+  # keep origin in micro_links
+  micro_links <- met2micro %>%
+    dplyr::group_by(annotation_short, to, origin) %>%
+    dplyr::summarise(mean_abs_cor = mean(abs(correlation)), .groups = "drop") %>%
+    dplyr::rename(microbe = to)
+  
+  # split by origin
+  micro_maternal <- micro_links %>% filter(origin == "Maternal") %>% 
+    dplyr::rename(maternal_metabolite = annotation_short) %>%
+    dplyr::select(microbe, maternal_metabolite)
+  
+  micro_cord <- micro_links %>% filter(origin == "Cord") %>%
+    dplyr::rename(cord_metabolite = annotation_short) %>%
+    dplyr::select(microbe, cord_metabolite)
+  
+  # get metabolite-immune links, keep maternal and cord separate
+  immune_links <- met2immune %>%
+    dplyr::group_by(annotation_short, to, origin) %>%
+    dplyr::summarise(mean_abs_cor = mean(abs(correlation)), .groups = "drop") %>%
+    dplyr::rename(immune_cell = to)
+  
+  # split immune links before joining
+  immune_maternal <- immune_links %>% 
+    dplyr::filter(origin == "Maternal") %>% 
+    dplyr::rename(maternal_immune = immune_cell) %>%
+    dplyr::select(annotation_short, maternal_immune)
+  
+  immune_cord <- immune_links %>% 
+    dplyr::filter(origin == "Cord") %>% 
+    dplyr::rename(cord_immune = immune_cell) %>%
+    dplyr::select(annotation_short, cord_immune)
+  
+  # join: microbe -> maternal metabolite -> maternal immune
+  maternal_path <- micro_maternal %>%
+    dplyr::inner_join(immune_maternal, by = c("maternal_metabolite" = "annotation_short"),
+               relationship = "many-to-many") %>%
+    dplyr::mutate(cord_metabolite = NA_character_, 
+           cord_immune     = NA_character_)
+  
+  # join: microbe -> cord metabolite -> cord immune  
+  cord_path <- micro_cord %>%
+    dplyr::inner_join(immune_cord, by = c("cord_metabolite" = "annotation_short"),
+               relationship = "many-to-many") %>%
+    dplyr::mutate(maternal_metabolite = NA_character_, 
+           maternal_immune     = NA_character_)
+  
+  if(nrow(maternal_path) == 0 | nrow(cord_path) == 0){
+    cat("Skipping because no flow:", this_met_group)
+    next
+  }
+  
+  # get all metabolites across both paths
+  all_metabolites <- union(unique(maternal_path$maternal_metabolite),
+                           unique(cord_path$cord_metabolite))
+  
+  colpal <- c(pals::brewer.divdiv(), pals::brewer.divseq())[1:length(all_metabolites)]
+  names(colpal) <- all_metabolites
+  
+  # force same levels in both
+  maternal_path <- maternal_path %>% 
+    dplyr::mutate(metabolite = factor(maternal_metabolite, levels = all_metabolites))
+  
+  cord_path <- cord_path %>%
+    dplyr::mutate(metabolite = factor(cord_metabolite, levels = all_metabolites))
+
+  # maternal path only
+  p_maternal <- ggplot(maternal_path %>% mutate(metabolite = maternal_metabolite),
+                       aes(y     = 1,
+                           axis1 = microbe,
+                           axis2 = maternal_metabolite,
+                           axis3 = maternal_immune)) +
+    geom_alluvium(aes(fill = metabolite), width = 1/10, alpha = 0.6,
+                  curve_type = "sine", color = "white", linewidth = 0.2) +
+    scale_fill_manual(values = colpal, name = "Metabolite", na.translate = FALSE,
+                      drop = FALSE) +
+    geom_stratum(width = 1/8, fill = "grey95", color = "grey40", linewidth = 0.3) +
+    geom_text(stat = "stratum", aes(label = after_stat(stratum)),
+              size = 4.5, color = "grey15", fontface = "bold") +
+    scale_x_discrete(limits = c("Maternal\nMicrobiome", "Maternal\nMetabolite", "Maternal\nImmune"),
+                     expand = c(0.15, 0.15)) +
+    scale_y_continuous(breaks = NULL) +
+    labs(title = "Maternal", y = NULL, x = NULL) +
+    theme_minimal(base_family = "Arial") +
+    theme(axis.text.x  = element_text(size = 13, face = "bold", color = "grey20"),
+          axis.text.y  = element_blank(),
+          panel.grid   = element_blank(),
+          plot.title   = element_text(size = 17, face = "bold", color = "grey20",
+                                      hjust = 0.5),
+          legend.title = element_text(size = 12, face = "bold"),
+          legend.text  = element_text(size = 12),
+          legend.position = "right")
+  
+  # cord path only
+  p_cord <- ggplot(cord_path %>% mutate(metabolite = cord_metabolite),
+                   aes(y     = 1,
+                       axis1 = microbe,
+                       axis2 = cord_metabolite,
+                       axis3 = cord_immune)) +
+    geom_alluvium(aes(fill = metabolite), width = 1/10, alpha = 0.6,
+                  curve_type = "sine", color = "white", linewidth = 0.2) +
+    scale_fill_manual(values = colpal, name = "Metabolite", na.translate = FALSE,
+                      drop = FALSE) +
+    geom_stratum(width = 1/8, fill = "grey95", color = "grey40", linewidth = 0.3) +
+    geom_text(stat = "stratum", aes(label = after_stat(stratum)),
+              size = 4.5, color = "grey15", fontface = "bold") +
+    scale_x_discrete(limits = c("Maternal\nMicrobiome", "Cord\nMetabolite", "Cord\nImmune"),
+                     expand = c(0.15, 0.15)) +
+    scale_y_continuous(breaks = NULL) +
+    labs(title = "Cord", y = NULL, x = NULL) +
+    theme_minimal(base_family = "Arial") +
+    theme(axis.text.x  = element_text(size = 13, face = "bold", color = "grey20"),
+          axis.text.y  = element_blank(),
+          legend.position = "right",
+          legend.title = element_text(size = 12, face = "bold"),
+          legend.text  = element_text(size = 12),
+          panel.grid   = element_blank(),
+          plot.title   = element_text(size = 17, face = "bold", color = "grey20",
+                                      hjust = 0.5))
+  
+  # combine
+  p <- p_maternal + p_cord +
+    plot_layout(guides = "collect") 
+  
+  n_paths <- max(nrow(maternal_path), nrow(cord_path))
+  
+  plot_height <- dplyr::case_when(
+    n_paths <= 10  ~ 4,
+    n_paths <= 15  ~ 6,
+    n_paths <= 20  ~ 8,
+    n_paths <= 35 ~ 10,
+    n_paths <= 55 ~ 11,
+    TRUE           ~ 10
+  )
+  
+  plot_width <- dplyr::case_when(
+    n_paths <= 25 ~ 1,
+    n_paths <= 35 ~ 1.75,
+    n_paths <= 55 ~ 2.5,
+    TRUE           ~ 0
+  )
+  
+  ggsave(file = glue::glue("{alluv_dir}{Sys.Date()}_{this_met_group}_alluvial.png"),
+         height = plot_height,
+         width = 18 + plot_width,
+         dpi = 300)
+  
+  print(this_met_group)
+  
+}
+```
