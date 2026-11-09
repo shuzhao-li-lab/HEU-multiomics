@@ -1,0 +1,1281 @@
+---
+title: "04_HEU_Multiomics_Immune_Metabolomics"
+format: html
+editor: visual
+---
+
+## Notebook Setup
+
+```{r}
+#| label: setup
+#| warning: false
+
+library(tidyverse)
+library(matrixTests)
+library(ggrepel)
+library(ComplexHeatmap)
+library(showtext)
+library(ggalluvial)
+library(future.apply)
+plan(multisession, workers = 4) # adjust cores
+library(circlize)
+library(patchwork)
+library(igraph)
+library(ggraph)
+
+font_add("Arial", "/System/Library/Fonts/Supplemental/Arial.ttf")
+showtext_opts(dpi = 300)
+showtext_auto(enable = TRUE)
+
+# metabolomics data path (datafreeze)
+### UPDATE PATH TO LOCATION OF DATAFREEZE ON YOUR COMPUTER
+datafreeze_dir <- "/Volumes/T7/Li Lab/Projects/HEU/for_github/metab_notebooks/02_heu_metabolomics_analysis/2026_11_04_HEU_MultiOmics_DataFreeze/"
+
+annot_data <- glue::glue("{datafreeze_dir}JC_annotations/2026-08-07_combined_heu_annotations_authlib_csm_srm_l2_l4.csv") %>%
+  read.csv()
+
+# date when metabolomics analysis completed
+metab_results_date <- "2026-08-12"
+
+metab_data_path <- glue::glue("{datafreeze_dir}02_heu_metabolomics_analysis/{metab_results_date}_processed_data/") 
+
+volcano_dir <- glue::glue("{datafreeze_dir}02_heu_metabolomics_analysis/{metab_results_date}_results/figure1/volcano/")
+
+# UPDATE path for results from previous notebooks on your own computer
+
+results_dir <- glue::glue("/Volumes/T7/Li Lab/Projects/HEU/for_github/notebooks/01_heu_multiomics_analysis/heu_results/")
+
+results_date <- "2026-08-24"
+
+figure1_dir <- glue::glue("{results_dir}figure1/")
+figure2_dir <- glue::glue("{results_dir}figure2/")
+figure3_dir <- glue::glue("{results_dir}figure3/")
+dir.create(figure3_dir)
+
+# immune data path
+
+facs_data_path <- glue::glue("{results_dir}{results_date}_facs_results/")
+facs_names <- glue::glue("{datafreeze_dir}HEU_clinical_data/facs_data_names_filt.RDS") %>% readRDS()
+
+# functions
+
+preserve_upper <- c("PE", "PC", "SM",
+                    "PS", "LysoPC", "DL",
+                    "FAHFA") 
+
+greek_replacements <- c(
+  "??-Undecalactone"            = "g-Undecalactone",
+  "??-Methyl-cinnamic acid"     = "a-Methyl-cinnamic acid",
+  "??-D-Glucose pentaacetate"   = "b-D-Glucose pentaacetate"
+)
+
+clean_name_fn <- function(x) {
+  
+  # Remove everything after ";" (including the semicolon), if present
+  x <- sub(";.*$", "", x)
+  x <- trimws(x)
+  
+  is_lipid_style <- grepl("^[A-Za-z]{2,4}\\s?[0-9]", x)
+  out <- ifelse(is_lipid_style, x, stringr::str_to_title(x))
+  
+  for (abbr in preserve_upper) {
+    out <- gsub(paste0("\\b", stringr::str_to_title(abbr), "\\b"), abbr, out)
+  }
+  
+  # apply title-cased versions of the ORIGINAL names as lookup keys, since `out` has already been title-cased
+  greek_replacements_titled <- setNames(
+    greek_replacements,
+    stringr::str_to_title(names(greek_replacements))
+  )
+  matched <- match(out, names(greek_replacements_titled))
+  out <- ifelse(!is.na(matched), greek_replacements_titled[matched], out)
+  
+  out <- gsub("\\?\\?[-\\s]*", "", out)
+  out
+}
+
+```
+
+## Immune x Metabolomics
+
+### Load immune data
+
+```{r}
+
+# CORD 
+
+cord_facs_data <- glue::glue("{facs_data_path}heu_vs_huu_babies_all/{results_date}_facs_data_babies_all.csv") %>% read.csv(., row.names = 1)
+
+cord_facs_lm_res <- glue::glue("{facs_data_path}heu_vs_huu_babies_all/{results_date}_facs_results_baby.csv") %>% read.csv(., row.names = 1)
+
+cord_facs_top <- cord_facs_lm_res %>%
+  filter(term == "heuHEU" & p.adjusted < 0.1) %>% 
+  dplyr::pull(immune_cell)
+
+cord_volcano <- glue::glue("{results_dir}figure1/{results_date}_facs_volcano/{results_date}_heu_huu_baby_volcano_df.csv") %>% read.csv(., row.names = 1)
+
+# MATERNAL
+
+mat_facs_data <- glue::glue("{facs_data_path}heu_vs_huu_mothers_all/{results_date}_facs_data_mothers_all.csv") %>% read.csv(., row.names = 1)
+
+mat_facs_lm_res <- glue::glue("{facs_data_path}heu_vs_huu_mothers_all/{results_date}_facs_results_mother.csv") %>% read.csv(., row.names = 1)
+
+mat_facs_top <- mat_facs_lm_res %>%
+  filter(term == "heuHEU" & p.adjusted < 0.1) %>% 
+  dplyr::pull(immune_cell)
+
+mat_volcano <- glue::glue("{results_dir}figure1/{results_date}_facs_volcano/{results_date}_heu_huu_mom_volcano_df.csv") %>% read.csv(., row.names = 1)
+
+```
+
+### Immune x Metabolomics Correlations
+
+```{r}
+
+modes <- c("HILIC_neg", "HILIC_pos", "RP_neg", "RP_pos") 
+
+this_met_facs_dir <- glue::glue("{figure3_dir}/{Sys.Date()}_metab_facs_corr/")
+dir.create(this_met_facs_dir)
+
+for(m in modes){
+  
+  this_metab_data <- glue::glue("{metab_data_path}{metab_results_date}_{m}/")
+  
+  this_ft_tbl <- list.files(this_metab_data,
+                            pattern = "feature_table",
+                            full.names = TRUE) %>%
+    read.csv(., row.names = 1) %>%
+    t()
+  
+  this_metadata <- list.files(this_metab_data,
+                              pattern = "metadata",
+                              full.names = TRUE) %>%
+    read.csv(., row.names = 1)
+  
+  for(this_who in c("Maternal", "Cord")){
+    
+    ### MATERNAL SAMPLES FIRST ###
+    
+    if(this_who == "Maternal"){
+      
+      this_metadata_filt <- this_metadata %>%
+        dplyr::filter(origin == "Maternal" & status == "HEU")
+      
+      meta_df_immune <- mat_facs_data %>%
+        dplyr::mutate(Sample_ID = paste0(sample_id, "_M")) %>%
+        dplyr::left_join(., this_metadata_filt) %>%
+        dplyr::filter(!is.na(sample_name))
+      
+      top_facs <- mat_facs_top
+      
+    }else{
+      
+      this_metadata_filt <- this_metadata %>%
+        filter(origin == "Cord" & status == "HEU")
+      
+      meta_df_immune <- cord_facs_data %>%
+        dplyr::mutate(Sample_ID = paste0(sample_id, "_B")) %>%
+        dplyr::left_join(., this_metadata_filt) %>%
+        dplyr::filter(!is.na(sample_name))
+      
+      top_facs <- cord_facs_top
+    }
+    
+    # Make sure samples (rownames) match and are in the same order
+    common_samples <- intersect(rownames(this_ft_tbl), meta_df_immune$sample_name)
+    
+    # subset metabolomic df
+    features_df_filt <- this_ft_tbl[common_samples, , drop = FALSE] %>%
+      as.data.frame()
+    
+    meta_df_immune_ordered <- meta_df_immune %>%
+      dplyr::filter(sample_name %in% common_samples) %>%
+      dplyr::arrange(match(sample_name, common_samples))
+    
+    immune_df_filt <- meta_df_immune_ordered %>%
+      dplyr::select(all_of(top_facs)) 
+    
+    stopifnot(!anyNA(meta_df_immune_ordered$sample_name == common_samples))
+    
+    # Function for partial correlatation of one feature vector with all phenotypes
+    correlate_feature <- function(feature_vec, phenos) {
+      purrr::map(phenos, ~ suppressWarnings(cor.test(feature_vec, .x, method = "spearman")))
+    }
+    
+    # Apply to all features (columns)
+    cor_results <- map_df(colnames(features_df_filt), function(feature_name) {
+      feature_vec <- features_df_filt[[feature_name]]
+      cors <- correlate_feature(feature_vec, immune_df_filt)
+      tibble(feature = feature_name, 
+             immune_cell = names(cors), 
+             correlation = sapply(cors, "[[", "estimate"),
+             pvalue = sapply(cors, "[[", "p.value"))
+    }) %>%
+      dplyr::mutate(n_samples = length(common_samples),
+                    samples_ex = common_samples[1]) %>%
+      # p-value correct per immune cell not across all
+      dplyr::group_by(immune_cell) %>%
+      dplyr::mutate(padj = p.adjust(pvalue, method = "BH")) %>%
+      dplyr::ungroup()
+    
+    this_volcano_df <- read.csv(list.files(path = volcano_dir,
+                                           pattern = glue::glue("{m}.*{this_who}_volcano_df.csv"),
+                                           full.names = TRUE), row.names = 1) %>%
+      rename_with(~ paste0("volcano_", .x))
+    
+    cor_results_full <- cor_results %>%
+      dplyr::left_join(., this_volcano_df,
+                       by = join_by(feature == volcano_feature_id))
+    
+    write.csv(cor_results_full,
+              file = glue::glue("{this_met_facs_dir}{Sys.Date()}_{m}_heu_only_corr_facs_{this_who}.csv"))
+  }
+  
+}
+
+```
+
+### Heatmaps of metabolite groups x immune correlations
+
+#### Correlation data setup
+
+```{r}
+
+all_correlations <- list.files(this_met_facs_dir,
+                               recursive = TRUE,
+                               pattern = ".*_heu_only_corr_facs_.*\\.csv$",
+                               full.names = TRUE) 
+
+all_correlations_df_top <- all_correlations %>%
+  map_dfr(~ readr::read_csv(.x, show_col_types = FALSE) %>%
+            mutate(source_file = basename(.x))) %>%
+  dplyr::bind_rows() %>%
+  dplyr::mutate(origin = ifelse(grepl("Cord", source_file), "Cord", "Maternal"),
+                mode = case_when(
+                  grepl("HILIC_neg", source_file) ~ "HILIC_neg",
+                  grepl("HILIC_pos", source_file) ~ "HILIC_pos",
+                  grepl("RP_neg", source_file) ~ "RP_neg",
+                  grepl("RP_pos", source_file) ~ "RP_pos"
+                ),
+                pair = paste0(feature, "_", immune_cell),
+                pair_mode = paste0(feature, "_", immune_cell, "_", mode)) 
+
+all_correlations_df_top_named <- all_correlations_df_top %>%
+  dplyr::select(feature, volcano_lib_name, immune_cell, mode, origin, 
+                volcano_anot_level, pvalue, padj) %>%
+  dplyr::distinct() %>%
+  dplyr::filter(volcano_anot_level != "L4") %>%
+  dplyr::filter(pvalue <= 0.1) 
+
+```
+
+#### Setting metabolite groups for plotting
+
+```{r}
+
+metabolite_groups <- list(sex_hormones = c("estratriene", "estriol", "estrone", 
+                                           "pregnan", "hydroxyprogesterone",
+                                           "androsten", "androsterone",
+                                           "androstane", "androsta",
+                                           "pregnenolone",
+                                           "cholesterol", "cholesteryl"),
+                          
+                          corticosteroids = c("hydrocortisone", "tetrahydrocortisone",
+                                              "tetrahydroaldosterone"),
+                          
+                          vitamins = c("dihydroxyvitamin", "norvitamin",
+                                       "calcidiol", "retinoic",
+                                       "folinic", "tocopherol",
+                                       "pyridoxal", "pyridoxamine"),
+                          
+                          bile_acids = c("cholic"),
+                          
+                          sugars = c("ribose", "sedoheptulose",
+                                     "psicose", "mannitol", "fructose",
+                                     "glucuronic", "galactitol", "galactosamine",
+                                     "arabitol", "xylitol", "myo-inositol",
+                                     "myoinositol"),
+                          
+                          catecholamine_metabolism = c("tyrosine", 
+                                                       "dopamine",
+                                                       "l-dopa", 
+                                                       "5-s-cysteinyl-d-dopa", 
+                                                       "homovanillic"),
+                          
+                          bile_pigments = c("bili"),
+                          
+                          phosphocholines = c("lysopc", "pc\\(", "-pc", "pc ", 
+                                              "phosphocholine",
+                                              "phosphorylcholine"),
+                          
+                          sphingolipids = c("sm\\(", "sm "),
+                          
+                          ceramides = c("ceramide", "cer\\("),
+                          
+                          fatty_acids = c("linoleic", "linolenic", "arachidonic", 
+                                          "palmitic", "oleic acid", "hete", "stearic",
+                                          "palmitoleic", "oxodecanoic", "aenoic",
+                                          "adrenic", "octadecatetraenoic",
+                                          "oxoode", "decanoic", "hexanoic",
+                                          "eicos"),
+                          
+                          purine_metabolism = c("hypoxanthine",
+                                                "inosine",
+                                                "guanine",
+                                                "guanosine"),
+                          
+                          redox_metabolism = c("cysteinylglycine",
+                                               "l-cysteic acid",
+                                               "homocysteic acid",
+                                               "allantoin",
+                                               "n-acetyl carnosine",
+                                               "taurine",
+                                               "hypotaurine",
+                                               "pyroglutamic acid"),
+                          
+                          carnitines = c("carnitine"),
+                          
+                          dietary_polyphenols = c("cis-p-coumaric acid sulfate", 
+                                                  "cis-ferulic acid 4-sulfate", 
+                                                  "flavone",
+                                                  "genistein",
+                                                  "resveratrol"),
+                          
+                          creatine = c("creatinine", "creatine", "sarcosine"),
+                          
+                          microbiome = c("phenol sulfate", "phenylacetyl-L-glutamine",
+                                         "propionic acid", "hippuric", "ethylbenzoic acid"),
+                          
+                          tryptophan_metablism = c("serotonin", "tryptophan",
+                           "kynuren", "indole", "indoxyl",
+                           "melatonin", "tryptophal"))
+
+this_cor_output_dir <- glue::glue("{this_met_facs_dir}{Sys.Date()}_metabolomics_immune_heu_only_correlation_heatmaps/")
+dir.create(this_cor_output_dir)
+
+exclude_mets <- c("Ethyl 4-methyl-5-(1-methylethoxy)-9H-pyrido(3,4-b)indole-3-carboxylate",
+                  "(6S)-2-chloro-5,6,7,8,9,10-hexahydrocyclohepta[b]indole-6-carboxamide",
+                  "4-Hydroxy-8-methyl-6-(4,5,6-trimethoxy-1H-indole-2-carbonyl)-3,6,7,8-tetrahydro-3,6-diaza-AS-indacene-2-carboxylic acid methyl ester",
+                  "Tetradecyloxypropionic acid",
+                  "Dodecanoic acid, sulfophenyl ester",
+                  "12-Oxododecanoic acid",
+                  "(2S)-6-amino-2-[6,8-bis(sulfanyl)octanoylamino]hexanoic acid",
+                  "3,4-Dimethyl-5-propyl-2-furantridecanoic acid",
+                  "2-Amino-6-[4-[(2-tert-butyl-6-methoxy-8-quinolyl)amino]pentylcarbamoylamino]hexanoic acid",
+                  "N-(6-(Methylthio)quinolin-5-yl)-2-(hexylthio)decanoic acid amide",
+                  "11-{2-[(E)-(4-Bromophenyl)diazenyl]-1H-imidazol-1-yl}undecanoic acid",
+                  "5-Heneicosyl-1,3-benzenediol"
+                  )
+```
+
+#### Plotting heatmaps
+
+```{r}
+
+for(this_who in c("Maternal", "Cord")){
+  
+  for(this_path in names(metabolite_groups)){
+    
+    met_corrs_filt <- all_correlations_df_top %>%
+      dplyr::filter(!is.na(volcano_lib_name),
+                    origin %in% this_who,
+                    volcano_pvalue <= 0.05) %>%
+      dplyr::filter(grepl(paste0(tolower(metabolite_groups[[this_path]]), collapse = "|"), 
+                          tolower(volcano_lib_name))) %>%
+      dplyr::filter(immune_cell %in% facs_names$plot_names) %>%
+      dplyr::left_join(., facs_names,
+                       by = join_by(immune_cell == plot_names)) %>%
+      mutate(
+        significance = case_when(
+          pvalue < 0.001 ~ "***",
+          pvalue < 0.01  ~ "**",
+          pvalue < 0.05  ~ "*",
+          TRUE ~ ""),
+        clean_name = clean_name_fn(volcano_lib_name),
+        clean_name = stringr::str_squish(clean_name),
+        clean_name = gsub("\\(\\)", "", clean_name),
+        clean_name = stringr::str_trunc(clean_name, 25, ellipsis = "..."),
+        plot_nm = paste0(clean_name, "_", feature )) %>%
+      dplyr::filter(volcano_anot_level != "L4") %>%
+      dplyr::group_by(feature) %>%
+      dplyr::filter(any(pvalue <= 0.05)) %>%
+      dplyr::ungroup()
+    
+    if(!all(is.na(exclude_mets))){
+      met_corrs_filt <- met_corrs_filt %>%
+        dplyr::filter(!volcano_lib_name %in% exclude_mets)
+    }
+    
+    if(nrow(met_corrs_filt) == 0){
+      next;
+    }
+    
+    # add a strip about whether cells are up or down-regulated
+    dir_colors <- c(Up = "#E08214", Down = "#542788")
+    
+    marker_dir <- met_corrs_filt %>%
+      dplyr::distinct(markers, immune_cell)
+    
+    if(this_who == "Cord"){
+      cells <- "Cord plasma"
+      
+      marker_dir <- marker_dir %>%
+        dplyr::left_join(., cord_volcano,
+                         by = "immune_cell") %>%
+        dplyr::mutate(
+          direction = ifelse(log2fc > 0, "Up", "Down")
+        )
+      
+    }else{
+      cells <- "Maternal plasma"
+      
+      marker_dir <- marker_dir %>%
+        dplyr::left_join(., mat_volcano,
+                         by = "immune_cell") %>%
+        dplyr::mutate(
+          direction = ifelse(log2fc > 0, "Up", "Down")
+        )
+    }
+    
+    cor_mat <- met_corrs_filt %>%
+      dplyr::select(markers, panel, plot_nm, correlation) %>%
+      dplyr::group_by(markers, plot_nm) %>%
+      dplyr::slice_head(n = 1) %>%
+      dplyr::ungroup() %>%
+      dplyr::select(-panel) %>%
+      pivot_wider(names_from = plot_nm, values_from = correlation) %>%
+      tibble::column_to_rownames("markers") %>%
+      as.matrix()
+    
+    sig_mat <- met_corrs_filt %>%
+      select(markers, panel, plot_nm, significance) %>%
+      dplyr::group_by(markers, plot_nm) %>%
+      dplyr::slice_head(n = 1) %>%
+      dplyr::ungroup() %>%
+      dplyr::select(-panel) %>%
+      pivot_wider(names_from = plot_nm, values_from = significance) %>%
+      tibble::column_to_rownames("markers") %>%
+      as.matrix()
+    sig_mat <- sig_mat[rownames(cor_mat), colnames(cor_mat), drop = FALSE]
+    
+    dir_vec <- marker_dir %>%
+      distinct(markers, direction) %>%
+      tibble::deframe()
+    dir_vec <- dir_vec[rownames(cor_mat)]
+    
+    dir_colors <- c(Up = "#E08214", Down = "#542788")
+    col_fun <- circlize::colorRamp2(c(-1, 0, 1), c("#2166AC", "#F7F7F7", "#B2182B"))
+    
+    ht <- Heatmap(
+      cor_mat,
+      name = "Correlation",
+      col  = col_fun,
+      
+      cell_fun = function(j, i, x, y, width, height, fill) {
+        s <- sig_mat[i, j]
+        if (!is.na(s) && s != "") grid.text(s, x, y, gp = gpar(fontsize = 10, fontface = "bold"))
+      },
+      
+      # strip on the far left, names on its left, tight to the heatmap
+      left_annotation = rowAnnotation(
+        Regulation = dir_vec,
+        col = list(Regulation = dir_colors),
+        show_annotation_name = FALSE,
+        gp = gpar(col = "white", lwd = 1),
+        simple_anno_size = unit(4, "mm")
+      ),
+      row_names_side = "left",
+      
+      cluster_rows = TRUE, 
+      clustering_method_rows = "ward.D2",
+      show_row_dend = FALSE,
+      cluster_columns = FALSE,
+      column_names_side = "bottom", 
+      column_names_centered = FALSE,
+      column_names_rot = 45,
+      row_names_gp = gpar(fontsize = 9),
+      column_names_gp = gpar(fontsize = 8),
+      rect_gp = gpar(col = "white", lwd = 1),
+      
+      # square cells
+      width  = unit(ncol(cor_mat) * 6, "mm"),
+      height = unit(nrow(cor_mat) * 6, "mm"),
+      
+      column_title = glue::glue("{this_path}\nCorrelation Heatmap in {cells}"),
+      column_title_gp = gpar(fontsize = 8)
+    )
+    
+    w <- ncol(cor_mat) * 6 / 25.4 + 3.5
+    h <- nrow(cor_mat) * 6 / 25.4 + 3
+    
+    pdf(file = glue::glue("{this_cor_output_dir}{Sys.Date()}_{janitor::make_clean_names(this_path)}_corr_facs_{this_who}_all_modes_heatmap.pdf"),
+        width = w, 
+        height = h)
+    draw(ht)
+    dev.off()
+    
+  }
+  
+}
+
+```
+
+### Boxplots for some groups for writing
+
+#### Function
+
+```{r}
+
+plot_feature_boxplot <- function(
+    this_feature,
+    this_m,
+    this_who,
+    all_volcano_df,
+    bp_dir,
+    width = 5,
+    height = 3){
+  
+  plot_m <- stringr::str_replace_all(this_m, 
+                                     c("HILIC_neg" = "HILIC (-)",
+                                       "HILIC_pos" = "HILIC (+)",
+                                       "RP_neg"    = "RP (-)",
+                                       "RP_pos"    = "RP (+)"))
+  
+  if(this_who == "Cord"){
+      cells <- "Cord plasma"
+    }else{
+      cells <- "Maternal plasma"
+    }
+  
+  this_metab_data <- glue::glue("{metab_data_path}{metab_results_date}_{this_m}/")
+  
+  this_ft_tbl <- list.files(this_metab_data,
+                            pattern = "feature_table",
+                            full.names = TRUE) %>%
+    read.csv(., row.names = 1) %>%
+    t()
+  
+  this_metadata <- list.files(this_metab_data,
+                              pattern = "metadata",
+                              full.names = TRUE) %>%
+    read.csv(., row.names = 1)
+  
+  if(this_who == "Maternal"){
+    
+    this_metadata_filt <- this_metadata %>%
+      dplyr::filter(origin == "Maternal")
+  }else{
+    this_metadata_filt <- this_metadata %>%
+      filter(origin == "Cord")
+  }
+  
+  # Make sure samples (rownames) match and are in the same order
+  common_samples <- intersect(rownames(this_ft_tbl), this_metadata_filt$sample_name)
+  
+  # subset metabolomic df
+  features_df_filt <- this_ft_tbl[common_samples, , drop = FALSE] %>%
+    as.data.frame()
+  
+  # plot for single feature
+  
+  top_ft_df <- features_df_filt %>%
+    dplyr::select(all_of(this_feature)) %>%
+    tibble::rownames_to_column(.) %>%
+    dplyr::rename(sample_name = rowname) %>%
+    dplyr::left_join(., this_metadata_filt %>%
+                       dplyr::mutate(sample_id = gsub("_.*", "", Sample_ID)) %>%
+                       dplyr::select(sample_name, sample_id, status)) %>%
+    dplyr::mutate(status = factor(status, levels = c("HUU", "HEU"))) %>%
+    pivot_longer(., cols = all_of(this_feature), names_to = "feature_id") %>%
+    dplyr::left_join(., all_volcano_df %>%
+                       dplyr::filter(origin == this_who & mode == this_m) %>%
+                       dplyr::select(feature_id, plot_nm, mode, origin))
+  
+  color_pal <- c("#D41159", "#1A85FF")
+  names(color_pal) <- c("HEU", "HUU")
+  
+  p <- ggplot(top_ft_df, 
+              aes(x = status, 
+                  y = value)) +
+    geom_violin(aes(fill = status),
+                alpha = 0.6,
+                width = 0.9,
+                color = "grey20") +
+    geom_jitter(color = "grey15",
+                width = 0.12, 
+                alpha = 0.75, 
+                size = 1.25) +
+    ggpubr::geom_signif(
+      comparisons = list(
+        c("HEU", "HUU")
+      ),
+      map_signif_level = TRUE,
+      textsize = 2
+    ) +
+    geom_boxplot(
+      width = 0.15,
+      outlier.shape = NA,
+      alpha = 0.8,
+      fill = "white") +
+    scale_fill_manual(values = color_pal, guide = "none") +
+    scale_color_manual(values = color_pal, guide = "none") +
+    theme_classic() +
+    labs(x = "HIV Exposure",
+         y = "Log2 Intensity") +
+    theme(
+      text = element_text(family = "Arial"),
+      strip.background = element_blank(),
+      panel.spacing = unit(0.5, "lines"),
+      axis.text = element_text(size = 7),
+      axis.title.x = element_text(size = 7, margin = margin(t = 2.5)), # reduce space above x-axis title
+      axis.title.y = element_text(size = 7, margin = margin(r = 2.5)), # reduce space right of y-axis title
+      plot.title = element_text(size = 7.5, hjust = 0.5),
+      plot.subtitle = element_text(size = 6.5, hjust = 0.5),
+      strip.text = element_text(size = 6, margin = margin(b = 1, t = 1)),
+    ) +
+    ggtitle(top_ft_df$plot_nm[1],
+            subtitle = cells)
+  
+  ggsave(glue::glue("{bp_dir}{Sys.Date()}_{this_who}_{top_ft_df$plot_nm[1]}_box_plot.pdf"),
+         width = width,
+         height = height)
+  
+}
+
+```
+
+#### Plotting boxplots
+
+```{r}
+
+bp_dir <- glue::glue("{figure3_dir}{Sys.Date()}_metabolite_boxplots/")
+dir.create(bp_dir)
+
+volcano_files <- list.files(volcano_dir, full.names = TRUE, pattern = "volcano_df.csv")
+
+all_volcano_df <- volcano_files %>%
+  map_dfr(~ readr::read_delim(.x, show_col_types = FALSE) %>%
+            mutate(source_file = basename(.x))) %>%
+  dplyr::bind_rows() %>%
+  dplyr::mutate(
+    origin = case_when(grepl("Cord", source_file) ~ "Cord",
+                       .default = "Maternal"),
+    mode = case_when(grepl("HILIC_neg", source_file) ~ "HILIC_neg",
+                     grepl("HILIC_pos", source_file) ~ "HILIC_pos",
+                     grepl("RP_neg", source_file) ~ "RP_neg",
+                     grepl("RP_pos", source_file) ~ "RP_pos",
+                     .default = NA)
+  ) %>%
+  dplyr::select(
+    feature_id,
+    mode, 
+    origin,
+    pvalue,
+    pvalue_adjusted,
+    important,
+    anot_level,
+    lib_name
+  ) %>%
+  dplyr::mutate(
+    clean_name = clean_name_fn(lib_name),
+        clean_name = stringr::str_squish(clean_name),
+        clean_name = gsub("\\(\\)", "", clean_name),
+        clean_name = stringr::str_trunc(clean_name, 25, ellipsis = "..."),
+        plot_nm = paste0(clean_name, "_", feature_id)
+  )
+  
+all_volcano_df_top <- all_volcano_df %>%
+  dplyr::filter(pvalue < 0.05 & anot_level != "L4") 
+
+plot_feature_boxplot(
+  this_feature = "F36453",
+  this_m = "HILIC_neg",
+  this_who = "Cord",
+  bp_dir = bp_dir,
+  all_volcano_df,
+  width = 2.5,
+  height = 2.75)
+
+plot_feature_boxplot(
+  this_feature = "F35900",
+  this_m = "HILIC_neg",
+  this_who = "Maternal",
+  bp_dir = bp_dir,
+  all_volcano_df,
+  width = 2.5,
+  height = 2.75)
+
+```
+
+### Efavirenz impact on immune profiles through the metabolome
+
+#### Heatmap version
+
+```{r}
+
+efv_immune_dir <- glue::glue("{figure3_dir}{Sys.Date()}_efavirenz_metab_immune_clinical_correlations/")
+dir.create(efv_immune_dir)
+
+all_efv_corrs <- list.files(figure2_dir,
+                      recursive = TRUE,
+                      full.names = TRUE,
+                      pattern = ".*efavirenz_correlations.tsv") %>%
+  map_dfr(~ readr::read_delim(.x, show_col_types = FALSE) %>%
+            mutate(source_file = basename(.x))) %>%
+  dplyr::bind_rows() %>%
+  dplyr::mutate(feature_mode = paste0(feature_id, "_", efv_mode),
+                clean_name_mode = paste0(clean_name, "_", efv_mode))
+
+clin_mets_immune_cors <- all_correlations_df_top %>%
+  dplyr::mutate(feature_mode = paste0(feature, "_", volcano_mode)) %>%
+  dplyr::filter(feature_mode %in% all_efv_corrs$feature_mode) %>%
+  dplyr::select(feature, immune_cell, correlation, pvalue, padj,
+                origin, mode, feature_mode,
+                volcano_lib_name, volcano_anot_level) %>%
+  dplyr::inner_join(., facs_names %>%
+                     dplyr::select(plot_names,
+                            markers,
+                            percent_group), 
+                   by = join_by(immune_cell == plot_names))
+
+heatmap_efv_immune <- dplyr::bind_rows(
+  # all_efv_corrs %>%
+  #   dplyr::select(clean_name_mode, efv_correlation, efv_pvalue, efv_origin) %>%
+  #   dplyr::rename(clin_met = clean_name_mode,
+  #                 correlation = efv_correlation,
+  #                 pvalue = efv_pvalue,
+  #                 origin = efv_origin) %>%
+  #   dplyr::mutate(correlate = "Efavirenz"),
+  
+  clin_mets_immune_cors %>%
+    dplyr::filter(immune_cell %in% facs_names$plot_names) %>%
+    dplyr::left_join(., all_efv_corrs %>%
+                       dplyr::select(feature_mode, clean_name_mode) %>%
+                       dplyr::distinct()) %>%
+    dplyr::mutate(immune_cell_label = paste0(markers, " (", percent_group, ")")) %>%
+    dplyr::rename(clin_met = clean_name_mode,
+                  correlate = immune_cell_label) %>%
+    dplyr::select(clin_met, correlation, pvalue, origin, correlate)
+)
+
+for(this_who in c("Maternal", "Cord")){
+  
+  top_clin_mets <- all_efv_corrs %>%
+    dplyr::filter(origin == this_who & pvalue <= 0.05) %>%
+    dplyr::select(clinical_variable, origin, clean_name_mode) %>%
+    dplyr::distinct()
+  
+  for(this_clin_var in unique(top_clin_mets$clinical_variable)){
+    
+    actual_top_clin_mets <- top_clin_mets %>%
+      dplyr::filter(clinical_variable == this_clin_var)
+    
+    heatmap_efv_immune_filt <- heatmap_efv_immune %>%
+      dplyr::filter(clin_met %in% actual_top_clin_mets$clean_name_mode) %>%
+      dplyr::filter(origin == this_who) %>%
+      dplyr::mutate(
+        significance = case_when(
+          pvalue < 0.001 ~ "***",
+          pvalue < 0.01  ~ "**",
+          pvalue < 0.05  ~ "*",
+          TRUE ~ ""),
+        correlate = factor(correlate,
+                           levels = c("Efavirenz", 
+                                      setdiff(unique(heatmap_efv_immune$correlate), "Efavirenz")))
+      ) %>%
+      dplyr::group_by(clin_met) %>%
+      dplyr::filter(any(pvalue <= 0.05)) %>%
+      dplyr::ungroup()
+    
+    if(nrow(heatmap_efv_immune_filt) == 0){
+      next
+    }
+    
+    if(this_who == "Cord"){
+      cells <- "CBMCs"
+    }else{
+      cells <- "Maternal PBMCs"
+    }
+    
+    clin_var_plotnm <- dplyr::case_when(
+      this_clin_var == "vl_log10__M"  ~ "log10(VL)",
+      this_clin_var == "cd4_count__M" ~ "CD4+ T cells/µL",
+      TRUE ~ NA_character_
+    )
+    
+    cor_p <- ggplot(heatmap_efv_immune_filt,
+                    aes(x = clin_met,
+                        y = correlate,
+                        fill = correlation)) +
+      geom_tile(color = "white", linewidth = 0.4) +
+      scale_fill_gradient2(low = "#2166AC", mid = "#F7F7F7", high = "#B2182B",
+                           midpoint = 0, limits = c(-1, 1), name = "Correlation",
+                           breaks = c(-1, -0.5, 0, 0.5, 1)) +
+      theme_minimal() +
+      labs(
+        title = glue::glue("{clin_var_plotnm}\nCorrelation in {cells}"),
+        x = NULL,
+        y = NULL,
+        fill = NULL
+      ) +
+      geom_text(aes(label = significance),
+                size = 4,
+                vjust = 0.5) +
+      theme(
+        axis.text.x = element_text(size = 9, angle = 45, hjust = 1),
+        panel.grid = element_blank(),
+        axis.text.y = element_text(size = 10),
+        axis.title = element_text(size = 11),
+        legend.title = element_text(size = 11),
+        legend.text = element_text(size = 9),
+        plot.title = element_text(size = 10)
+      ) +
+      coord_equal() 
+    
+    ggsave(cor_p,
+           file = glue::glue("{efv_immune_dir}{Sys.Date()}_{this_who}_{this_clin_var}_efv_facs_heatmap.pdf"),
+           height = 5,
+           width = 15)
+    
+  }
+}
+```
+
+#### Network version
+
+```{r}
+
+sig_threshold <- 0.05  # confirm raw vs adjusted p, and keep consistent across all three edge types
+
+cor_threshold <- 0.25
+
+clinvar_label_map <- c(
+  "cd4_count__M" = "CD4 count", 
+  "vl_log10__M"  = "Viral Load"
+)
+
+build_tripartite_graph <- function(this_origin) {
+  
+  valid_nodes <- all_efv_corrs %>%
+    dplyr::filter(origin == this_origin) %>%
+    dplyr::group_by(clinical_variable) %>%
+    dplyr::filter(pvalue <= 0.05) 
+  
+  # feature <-> EFV edges
+  efv_edges <- all_efv_corrs %>%
+    dplyr::filter(efv_pvalue < sig_threshold, efv_origin == this_origin,
+                  feature_mode %in% valid_nodes$feature_mode) %>%
+    dplyr::distinct(feature_mode, clean_name_mode, efv_correlation) %>%
+    dplyr::transmute(from = clean_name_mode, 
+                     to = "Efavirenz", 
+                     weight = efv_correlation, 
+                     edge_type = "efv")
+  
+  # feature <-> clinical_variable edges
+  clinvar_edges <- all_efv_corrs %>%
+    dplyr::filter(pvalue < sig_threshold, origin == this_origin,
+                  feature_mode %in% valid_nodes$feature_mode) %>%
+    dplyr::mutate(clinical_variable_label = clinvar_label_map[clinical_variable]) %>%
+    dplyr::distinct(feature_mode, clean_name_mode, clinical_variable_label, correlation) %>%
+    dplyr::transmute(from = clean_name_mode, 
+                     to = clinical_variable_label, 
+                     weight = correlation, 
+                     edge_type = "clinical")
+  
+  stopifnot(!anyNA(clinvar_edges$to))  # catch any unmapped clinical_variable before it silently drops
+  
+  # feature <-> immune_cell edges, with composite label from markers + percent_group
+  immune_edges <- clin_mets_immune_cors %>%
+    dplyr::filter(pvalue < sig_threshold, origin == this_origin,
+                  feature_mode %in% valid_nodes$feature_mode) %>%   
+    dplyr::mutate(immune_cell_label = paste0(markers, " (", percent_group, ")")) %>%
+    dplyr::left_join(
+      all_efv_corrs %>% dplyr::distinct(feature_mode, clean_name_mode),
+      by = c("feature_mode" = "feature_mode")
+    ) %>%
+    dplyr::filter(!is.na(clean_name_mode)) %>%   
+    dplyr::distinct(feature_mode, clean_name_mode, immune_cell_label, correlation) %>%
+    dplyr::transmute(from = clean_name_mode, 
+                     to = immune_cell_label, 
+                     weight = correlation, 
+                     edge_type = "immune")
+  
+  all_edges <- dplyr::bind_rows(efv_edges, clinvar_edges, immune_edges) %>%
+    dplyr::filter(abs(weight) >= cor_threshold)
+  
+  feature_counts <- all_edges %>%
+    dplyr::count(from, edge_type) %>%
+    dplyr::count(from, name = "n_relationship_types")
+  
+  hub_features <- feature_counts %>% 
+    dplyr::filter(n_relationship_types >= 2) %>% 
+    dplyr::pull(from)
+  stopifnot(length(hub_features) > 0)
+  
+  all_edges_filt <- all_edges %>%
+    dplyr::filter(from %in% hub_features) %>%
+    dplyr::rename(correlation_value = weight)   # avoid colliding with igraph's internal "weight"
+  
+  nodes <- dplyr::bind_rows(
+    tibble::tibble(name = unique(all_edges_filt$from), type = "metabolite"),
+    tibble::tibble(name = unique(all_edges_filt$to[all_edges_filt$edge_type == "efv"]), type = "efv"),
+    tibble::tibble(name = unique(all_edges_filt$to[all_edges_filt$edge_type == "clinical"]), type = "clinical_variable"),
+    tibble::tibble(name = unique(all_edges_filt$to[all_edges_filt$edge_type == "immune"]), type = "immune_cell")
+  ) %>%
+    dplyr::distinct(name, .keep_all = TRUE)
+  
+  igraph::graph_from_data_frame(all_edges_filt, vertices = nodes, directed = FALSE)
+}
+
+g_maternal <- build_tripartite_graph("Maternal")
+g_cord     <- build_tripartite_graph("Cord")
+
+shape_map <- c(metabolite = 21, efv = 8, clinical_variable = 22, immune_cell = 23)
+
+type_levels <- c("metabolite", "efv", "clinical_variable", "immune_cell")
+type_colors <- setNames(c("#B8C4D0", "#E25822", "#008856", "#B07AA1"), type_levels)
+
+edge_type_levels <- c("efv", "clinical", "immune")
+edge_colors <- setNames(c("#E25822", "#008856", "#B07AA1"), edge_type_levels)
+
+type_display_labels <- c(
+  metabolite        = "Metabolite",
+  efv               = "Efavirenz",
+  clinical_variable = "Clinical",
+  immune_cell       = "Immune"
+)
+
+edge_display_labels <- c(
+  efv      = "Efavirenz",
+  clinical = "Clinical",
+  immune   = "Immune"
+)
+
+plot_graph <- function(g, 
+                       title, 
+                       show_legend = TRUE,
+                       gg_layout = "fr") {
+  
+  V(g)$label_face <- ifelse(V(g)$type == "metabolite", "plain", "bold")
+  
+  set.seed(42)
+  
+  ggraph(g, layout = gg_layout, weights = NA) +
+    
+    geom_edge_link(aes(color = edge_type, width = abs(correlation_value)), alpha = 0.5) +
+    
+    geom_node_point(
+      data = function(x) dplyr::filter(x, type == "metabolite"),
+      shape = 21, fill = "white", color = "grey20", size = 2, stroke = 0.5
+    ) +
+    
+    geom_node_point(
+      data = function(x) dplyr::filter(x, type != "metabolite"),
+      aes(shape = type, fill = type), color = "black", stroke = 0.8, size = 5
+    ) +
+
+    geom_node_text(
+      data = function(x) dplyr::filter(x, type != "metabolite"),
+      aes(label = name), repel = TRUE, size = 4, fontface = "bold",
+      max.overlaps = Inf, 
+      box.padding = 0.5, 
+      point.padding = 0.3,
+      force = 3,
+      min.segment.length = 0.1
+    ) +
+    
+    geom_node_text(
+      data = function(x) dplyr::filter(x, type == "metabolite"),
+      aes(label = name), repel = TRUE, size = 4, alpha = 0.9, fontface = "plain",
+      max.overlaps = Inf,
+      box.padding = 0.3,
+      force = 3
+    ) +
+    
+    scale_shape_manual(values = shape_map, labels = type_display_labels, name = "Node type") +
+    scale_fill_manual(values = type_colors, labels = type_display_labels, name = "Node type") +
+    scale_edge_color_manual(values = edge_colors, labels = edge_display_labels, name = "Edge type") +
+    scale_edge_width(range = c(0.5, 2.5), name = "Correlation strength") +
+    
+    theme_void() +
+    theme(legend.position = if (show_legend) "right" else "none")
+}
+
+ggsave(
+  filename = glue::glue("{efv_immune_dir}{Sys.Date()}_efv_immune_cd4_vl_metabolite_network_cord_heu_only.pdf"),
+  plot = plot_graph(g_cord, 
+             "Cord", 
+             show_legend = FALSE,
+             gg_layout = "stress"),
+  width = 10,
+  height = 8,
+  units = "in")
+
+ggsave(
+  filename = glue::glue("{efv_immune_dir}{Sys.Date()}_efv_immune_cd4_vl_metabolite_network_maternal_heu_only.pdf"),
+  plot = plot_graph(g_maternal, 
+             "Maternal", 
+             show_legend = FALSE,
+             gg_layout = "stress"),
+  width = 10,
+  height = 8,
+  units = "in")
+```
+
+#### Hubs summary
+
+```{r}
+
+get_hub_summary <- function(g, origin_label) {
+  
+  vertex_df <- igraph::as_data_frame(g, what = "vertices") %>%
+    tibble::as_tibble()
+  
+  edge_df <- igraph::as_data_frame(g, what = "edges") %>%
+    tibble::as_tibble()
+  
+  degree_by_type <- dplyr::bind_rows(
+    edge_df %>% dplyr::select(name = from, edge_type),
+    edge_df %>% dplyr::select(name = to, edge_type)
+  ) %>%
+    dplyr::count(name, edge_type) %>%
+    tidyr::pivot_wider(names_from = edge_type, values_from = n, values_fill = 0)
+  
+  edge_type_cols <- intersect(c("efv", "clinical", "immune"), names(degree_by_type))
+  
+  vertex_df %>%
+    dplyr::filter(type == "metabolite") %>%
+    dplyr::left_join(degree_by_type, by = "name") %>%
+    dplyr::mutate(dplyr::across(dplyr::all_of(edge_type_cols), ~ tidyr::replace_na(.x, 0))) %>%
+    dplyr::rowwise() %>%
+    dplyr::mutate(
+      degree = igraph::degree(g, v = name),
+      n_relationship_types = sum(dplyr::c_across(dplyr::all_of(edge_type_cols)) > 0)
+    ) %>%
+    dplyr::ungroup() %>%
+    dplyr::mutate(origin = origin_label) %>%
+    dplyr::arrange(dplyr::desc(n_relationship_types), dplyr::desc(degree))
+}
+
+hubs_maternal <- get_hub_summary(g_maternal, "Maternal")
+hubs_cord     <- get_hub_summary(g_cord, "Cord")
+
+hubs_all <- dplyr::bind_rows(hubs_maternal, hubs_cord) %>%
+  dplyr::filter(n_relationship_types == 3) %>%
+  dplyr::mutate(mode = sub("^.*_([^_]+_[^_]+)$", "\\1", name))
+
+```
+
+#### Boxplots for hubs
+
+##### Function
+
+```{r}
+
+plot_hub_boxplot<- function(
+    this_top_clin_mets,
+    this_ft_tbl,
+    this_meta,
+    these_samples,
+    this_m,
+    this_who,
+    bp_dir,
+    width = 5,
+    height = 3){
+  
+  plot_m <- stringr::str_replace_all(m, 
+                                     c("HILIC_neg" = "HILIC (-)",
+                                       "HILIC_pos" = "HILIC (+)",
+                                       "RP_neg"    = "RP (-)",
+                                       "RP_pos"    = "RP (+)"))
+  
+  # plot for single feature
+  top_features <- this_top_clin_mets
+  
+  this_clin_var <- top_features$clinical_variable
+  
+  top_ft_df <- this_ft_tbl %>%
+    as.data.frame() %>%
+    dplyr::select(all_of(top_features$feature_id)) %>%
+    tibble::rownames_to_column(.) %>%
+    dplyr::rename(sample_name = rowname) %>%
+    dplyr::filter(sample_name %in% these_samples$sample_name) %>%
+    dplyr::left_join(., these_samples %>%
+                       dplyr::mutate(sample_id = gsub("_.*", "", Sample_ID)) %>%
+                       dplyr::select(sample_name, sample_id, status)) %>%
+    dplyr::left_join(., this_meta,
+                     by = "sample_id") %>%
+    dplyr::mutate(status = factor(status, levels = c("HUU", "HEU"))) %>%
+    pivot_longer(., cols = all_of(top_features$feature_id), names_to = "feature_id") %>%
+    dplyr::left_join(., top_features %>%
+                       dplyr::select(feature_id, clean_name_mode))
+  
+  if(this_clin_var == "cd4_count__M"){
+    top_ft_df <- top_ft_df %>%
+      dplyr::mutate(plot_factor = aids) %>%
+      dplyr::filter(!is.na(plot_factor))
+    
+    factor_levels <- levels(top_ft_df$aids)
+    factor_name <- "CD4+ T cells/µl"
+    factor_comparisons <- list(c("HUU", "AIDS-"), 
+                               c("HUU", "AIDS+"), 
+                               c("AIDS-", "AIDS+"))
+    
+  }else{
+    top_ft_df <- top_ft_df %>%
+      dplyr::mutate(plot_factor = viral_load) %>%
+      dplyr::filter(!is.na(plot_factor))
+    
+    factor_levels <- levels(top_ft_df$viral_load)
+    factor_name <- "log10 viral load (copies/mL)"
+    factor_comparisons <- list(c("HUU", "Undetectable"), 
+                               c("HUU", "Detectable"), 
+                               c("Undetectable", "Detectable"))
+    
+  }
+  
+  factor_colors <- setNames(c("#B8C4D0", "#FFA405", "#4C005C"), factor_levels)
+  
+  p <- ggplot(top_ft_df, 
+              aes(x = plot_factor, 
+                  y = value)) +
+    geom_violin(aes(fill = plot_factor),
+                alpha = 0.4,
+                width = 0.9,
+                color = NA) +
+    geom_jitter(aes(color = plot_factor),
+                width = 0.12, 
+                alpha = 0.6, 
+                size = 1.5) +
+    ggpubr::geom_signif(
+      comparisons = factor_comparisons,
+      map_signif_level = TRUE,
+      textsize = 2
+    ) +
+    geom_boxplot(
+      width = 0.15,
+      outlier.shape = NA,
+      alpha = 0.7,
+      fill = "white") +
+    scale_fill_manual(values = factor_colors, guide = "none") +
+    scale_color_manual(values = factor_colors, guide = "none") +
+    theme_classic() +
+    labs(x = factor_name,
+         y = "Log2 Intensity") +
+    theme(
+      text = element_text(family = "Arial"),
+      strip.background = element_blank(),
+      panel.spacing = unit(0.5, "lines"),
+      axis.text = element_text(size = 7),
+      axis.title.x = element_text(size = 7, margin = margin(t = 2.5)), # reduce space above x-axis title
+      axis.title.y = element_text(size = 7, margin = margin(r = 2.5)), # reduce space right of y-axis title
+      plot.title = element_text(size = 7.5, hjust = 0.5),
+      strip.text = element_text(size = 6, margin = margin(b = 1, t = 1)),
+    ) +
+    ggtitle(top_ft_df$plot_name)
+  
+  ggsave(glue::glue("{bp_dir}{Sys.Date()}_{this_who}_{top_features$clean_name_mode}_box_plot.png"),
+         width = width,
+         height = height,
+         dpi = 300)
+  
+}
+```
+
+Execute boxplots.
+
+```{r}
+
+mom_meta <- glue::glue("{results_dir}{results_date}_mother_metadata.csv") %>% 
+  read.csv() %>%
+  dplyr::mutate(
+      viral_load_num = as.numeric(viral_load_visit1),
+      cd4_num        = as.numeric(cd4_count_visit1),
+  
+      viral_load = dplyr::case_when(
+        heu == "HUU" ~ "HUU",
+        heu == "HEU" & viral_load_num < 50  ~ "Undetectable",
+        heu == "HEU" & viral_load_num >= 50 ~ "Detectable",
+        TRUE ~ NA_character_
+      ),
+      viral_load = factor(viral_load, levels = c("HUU", "Undetectable", "Detectable")),
+  
+      aids = dplyr::case_when(
+        heu == "HUU" ~ "HUU",
+        heu == "HEU" & cd4_num < 200  ~ "AIDS+",
+        heu == "HEU" & cd4_num >= 200 ~ "AIDS-",
+        TRUE ~ NA_character_
+      ),
+      aids = factor(aids, levels = c("HUU", "AIDS-", "AIDS+"))
+    )
+
+cord_meta <- glue::glue("{results_dir}{results_date}_infant_metadata.csv") %>% 
+  read.csv() %>%
+  dplyr::left_join(., mom_meta %>% dplyr::select(sample_id, viral_load, aids))
+
+this_hubs_bp_dir <- glue::glue("{efv_immune_dir}{Sys.Date()}_hubs_boxplots/")
+dir.create(this_hubs_bp_dir)
+
+for(this_m in unique(hubs_all$mode)){
+  
+  this_m_hubs_all <- hubs_all %>%
+    dplyr::filter(mode == this_m)
+  
+  for(this_who in unique(this_m_hubs_all$origin)){
+    
+    top_clin_mets <- all_efv_corrs %>%
+      dplyr::filter(origin %in% this_who & pvalue <= 0.05 & clean_name_mode %in% this_m_hubs_all$name) %>%
+      dplyr::select(clinical_variable, origin, clean_name_mode, feature_id) %>%
+      dplyr::distinct() 
+    
+    this_met_output_dir <- glue::glue("{metab_data_path}{metab_results_date}_{this_m}/")
+    
+    this_ft_tbl <- list.files(this_met_output_dir,
+                              pattern = "feature_table",
+                              full.names = TRUE) %>%
+      read.csv(., row.names = 1) %>%
+      t()
+    
+    this_metadata <- list.files(this_met_output_dir,
+                                pattern = "metadata",
+                                full.names = TRUE) %>%
+      read.csv(., row.names = 1)
+    
+    these_samples <- this_metadata %>%
+      dplyr::filter(origin == this_who)
+    
+    if(this_who == "Cord"){
+      this_meta <- cord_meta
+    }else{
+      this_meta <- mom_meta
+    }
+    
+    these_feats <- top_clin_mets$feature_id %>% unique()
+    
+    for(this_feat in these_feats){
+      
+      this_top_clin_mets <- top_clin_mets %>%
+        dplyr::filter(feature_id == this_feat)
+
+        for(this_clin_var in unique(this_top_clin_mets$clinical_variable)){
+          
+          plot_hub_boxplot(
+            this_top_clin_mets,
+            this_ft_tbl,
+            this_meta,
+            these_samples,
+            this_m,
+            this_who,
+            this_hubs_bp_dir,
+            width = 3,
+            height = 2.5)
+      }
+    }
+    
+  }
+  
+}
+
+
+
+```
