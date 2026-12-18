@@ -1,5 +1,5 @@
 ---
-title: "MOFA"
+title: "HiCoNet Data Prep"
 format: html
 editor: visual
 ---
@@ -88,6 +88,14 @@ clean_name_fn <- function(x) {
   out
 }
 
+keep_common_cols <- function(list_of_matrices = NA){ 
+  # find the intersection of column names across all matrices 
+  common_cols <- Reduce(intersect, lapply(list_of_matrices, colnames)) 
+  # subset each matrix to those columns 
+  list_of_matrices_trimmed <- lapply(list_of_matrices, `[`, , common_cols, drop = FALSE) 
+  print(lapply(list_of_matrices_trimmed, dim)) 
+  return(list_of_matrices_trimmed) 
+} 
 ```
 
 ## HiCoNet
@@ -136,7 +144,7 @@ cord_immune_list <- vector("list")
 
 for(m in modes){
   
-  this_metab_data <- glue::glue("{met_output_dir}{this_metab_data_date}_{m}/")
+  this_metab_data <- glue::glue("{metab_data_path}{this_metab_data_date}_{m}/")
   
   this_ft_tbl <- list.files(this_metab_data,
                             pattern = "feature_table",
@@ -220,11 +228,17 @@ otu_path <- list.files(path = figure5_dir,
                        pattern = "otu_df_filt",
                        recursive = TRUE,
                        full.names = TRUE)
+stopifnot("expected exactly one otu_df_filt file" = length(otu_path) == 1)
 
 otu_df_filt <- readRDS(otu_path)
+cat("otu_df_filt:", nrow(otu_df_filt), "genera x", ncol(otu_df_filt), "samples\n")
 
-nzv_otu <- caret::nearZeroVar(t(otu_df_filt)) 
-otu_df_filt_var <- t(otu_df_filt)[, -nzv_otu] %>% t()
+nzv_otu <- caret::nearZeroVar(t(otu_df_filt))
+cat("near-zero-variance genera to drop:", length(nzv_otu), "\n")
+
+# x[, -integer(0)] selects NOTHING in R, so only drop when there is something to drop
+otu_df_filt_var <- if (length(nzv_otu) > 0) otu_df_filt[-nzv_otu, , drop = FALSE] else otu_df_filt
+cat("genera kept:", nrow(otu_df_filt_var), "\n")
 
 ```
 
@@ -1861,16 +1875,20 @@ plot_micro_cluster_heatmap(m_clust = "Metabolomics_5",
 
 ```{r}
 
-top_microbes <- sub(".*\\.", "", corr_microbes_all_modes$microbe %>% unique())
+# DESeq2 results for mothers (HEU vs HUU), saved by notebook 05
+deseq_path <- list.files(figure4_dir, pattern = "deseq_results_mother.csv",
+                         recursive = TRUE, full.names = TRUE)
+stopifnot("deseq_results_mother.csv not found - add the write.csv line to notebook 05 first" = length(deseq_path) > 0)
+res_df <- read.csv(tail(deseq_path, 1))
+raw_genus <- res_df %>% dplyr::filter(pvalue < 0.05) %>% pull(genus)
 
 micro_cluster_members %>%
   dplyr::filter(cluster == "Microbiome_1" & feature %in% raw_genus) %>%
-  pull(feature) 
+  pull(feature)
 
+## immune
 
-## immune 
-
-top_mom <- maternal_facs_top %>% dplyr::filter(heu_significant) %>% pull(immune_cell)
+top_mom <- mat_facs_top
 
 ic_cluster_members %>%
   dplyr::filter(cluster == "Immune_cells_3" & immune_cell %in% top_mom) %>%
@@ -2444,7 +2462,7 @@ micro_cluster_members_cord %>%
 
 # immune
 
-top_bb <- cord_facs_top %>% dplyr::filter(heu_significant) %>% pull(immune_cell)
+top_bb <- cord_facs_top
 
 ic_cluster_members_cord_micro %>%
   dplyr::filter(cluster == "Immune_cells_13" & immune_cell %in% top_bb) %>%

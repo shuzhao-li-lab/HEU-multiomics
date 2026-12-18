@@ -17,6 +17,7 @@ library(circlize)
 library(ComplexHeatmap)
 library(cowplot)
 library(grid)
+library(GGally)
 
 font_add("Arial", "/System/Library/Fonts/Supplemental/Arial.ttf")
 showtext_opts(dpi = 300)

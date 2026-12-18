@@ -26,6 +26,8 @@ library(ggpubr)
 library(phyloseq)
 library(DESeq2)
 library(ggtext)
+library(igraph)
+library(ggraph)
 
 # need to start up basilisk
 test_env <- BasiliskEnvironment(
@@ -61,13 +63,10 @@ dir.create(mofa_dir)
 modes <- c("HILIC_neg", "HILIC_pos", "RP_neg", "RP_pos") 
 
 ### UPDATE PATH TO LOCATION OF DATAFREEZE ON YOUR COMPUTER
-data_freeze_path <- "/Volumes/T7/Li Lab/Projects/HEU/for_github/metab_notebooks/02_heu_metabolomics_analysis/2026_11_04_HEU_MultiOmics_DataFreeze/"
+datafreeze_dir <- data_freeze_path <- "/Volumes/T7/Li Lab/Projects/HEU/for_github/metab_notebooks/02_heu_metabolomics_analysis/2026_11_04_HEU_MultiOmics_DataFreeze/"
 
 annot_data <- glue::glue("{data_freeze_path}JC_annotations/2026-08-07_combined_heu_annotations_authlib_csm_srm_l2_l4.csv") %>%
   read.csv()
-
-### UPDATE PATH TO LOCATION OF DATAFREEZE ON YOUR COMPUTER
-datafreeze_dir <- "/Volumes/T7/Li Lab/Projects/HEU/for_github/metab_notebooks/02_heu_metabolomics_analysis/2026_11_04_HEU_MultiOmics_DataFreeze/"
 
 metab_results_date <- "2026-08-12"
 
@@ -109,6 +108,20 @@ clean_name_fn <- function(x) {
   out <- gsub("\\?\\?[-\\s]*", "", out)
   out
 }
+
+all_kp_df <- list.files(path = glue::glue("{data_freeze_path}/12_03_2025_empirical_compounds/"),
+                        pattern = "empirical_compounds.csv",
+                        recursive = TRUE,
+                        full.names = TRUE) %>%
+  map_dfr(~ readr::read_csv(.x, show_col_types = FALSE) %>%
+            mutate(source_file = basename(.x))) %>%
+  dplyr::mutate(mode = case_when(
+    grepl("HILIC_neg", source_file) ~ "HILIC_neg",
+    grepl("HILIC_pos", source_file) ~ "HILIC_pos",
+    grepl("RP_neg", source_file) ~ "RP_neg",
+    grepl("RP_pos", source_file) ~ "RP_pos",
+    TRUE ~ NA_character_
+  ))
 
 ```
 
@@ -1206,20 +1219,6 @@ factor1_plot <- plot_factor_loadings(m_factor1,
 Spearman correlation between top immune and metabolomics features.
 
 ```{r}
-
-all_kp_df <- list.files(path = glue::glue("{data_freeze_path}/12_03_2025_empirical_compounds/"),
-                        pattern = "empirical_compounds.csv",
-                        recursive = TRUE,
-                        full.names = TRUE) %>%
-  map_dfr(~ readr::read_csv(.x, show_col_types = FALSE) %>%
-            mutate(source_file = basename(.x))) %>%
-  dplyr::mutate(mode = case_when(
-    grepl("HILIC_neg", source_file) ~ "HILIC_neg",
-    grepl("HILIC_pos", source_file) ~ "HILIC_pos",
-    grepl("RP_neg", source_file) ~ "RP_neg",
-    grepl("RP_pos", source_file) ~ "RP_pos",
-    TRUE ~ NA_character_
-  ))
 
 comp.2.cc.fdr_narm <- function (output.file = "res.txt", data1, data2, method = "pearson", 
     p.adjust.methods = "local", threshold = 0.05, save = FALSE) 

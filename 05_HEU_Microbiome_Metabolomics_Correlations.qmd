@@ -360,6 +360,10 @@ res_df <- data.frame(
   as.data.frame(res)
   )
 
+write.csv(res_df,
+          glue::glue("{micro_dir}deseq_results_mother.csv"),
+          row.names = FALSE)
+
 # Add taxonomy annotations
 res_tax <- cbind(as(res, "data.frame"),
                  as(tax_table(ps_mom_g)[rownames(res), ], "matrix"))
